@@ -14,4 +14,61 @@ Delivery is **at least once**. Handlers must make external side effects idempote
 
 Python 3.11+, no third-party runtime dependencies, and a database on a local disk. Suitable for a small service or developer tool. SQLite's single-writer model is a deliberate limit; do not use this as a distributed queue over a network filesystem.
 
-The library, CLI, worker example, and regression tests are introduced through a feature pull request. Development history reflects actual work rather than reconstructed activity.
+## Try it
+
+```sh
+python -m pip install .
+eventharbor enqueue summarize '{"values":[3,5,8]}' --key example-1
+python examples/worker.py
+```
+
+Use a second terminal to inspect completion:
+
+```sh
+eventharbor list --state succeeded
+eventharbor show JOB_ID
+```
+
+PowerShell also accepts a single-quoted JSON argument; on older native-command argument handling, use the Python API below instead. Every command accepts `--db PATH` **before** its subcommand. The example worker reads `eventharbor.db` in the current directory and registers only the `summarize` handler. It never evaluates payloads as code.
+
+## Python API
+
+```python
+from eventharbor import Queue, Worker
+
+queue = Queue("jobs.db")
+job_id = queue.enqueue("sum", {"values": [3, 5, 8]}, key="order-123", max_attempts=3)
+worker = Worker(queue, {"sum": lambda payload: sum(payload["values"])})
+worker.run_once()
+assert queue.get(job_id)["result"] == 16
+```
+
+Handlers run synchronously in the worker's calling thread. A companion thread renews the lease while a long handler executes. If renewal fails, the worker refuses to acknowledge completion; the handler itself cannot be forcibly stopped. Make side effects idempotent and supervise worker processes externally. There is no hard job timeout or network API in this version.
+
+## Queue behavior
+
+- Higher priorities run first; delayed jobs cannot run until due. Workers can filter by handler kind.
+- A repeated idempotency key returns its existing ID when kind, payload, priority and maximum attempts match. Different values raise `IdempotencyConflict`. A repeated request does not reschedule an existing job; its original delay remains in effect.
+- Claims increment attempts. Failures wait 1, 2, 4, ... seconds, capped at 300 seconds. A crashed worker's expired lease is reclaimed by the next claim without this explicit-failure delay.
+- Exhausted jobs become `dead`; queued jobs can be cancelled. Lease expiry is processed lazily during claims. A `running` row can therefore have an expired timestamp until the next claim.
+- `complete`, `fail`, and `renew` require the current unexpired token. Renewal never shortens a lease. An old worker cannot acknowledge a reclaimed job.
+- Payloads/results are JSON up to 1 MiB each. Each job allows 1–100 attempts. History is kept across restarts. There is no automatic retention yet; monitor database growth.
+- The database uses local wall-clock timestamps. Avoid large clock jumps. Use a local disk, not a network filesystem. Queue files, lease tokens, job data and results should be restricted to trusted operators.
+
+Manual operations are available through `claim`, `ack`, `fail`, `renew`, and `cancel`; use `eventharbor COMMAND --help`. The claim response includes the token needed for subsequent operations. Handler exceptions persist only their type to reduce accidental credential exposure; manually supplied error strings are stored as given.
+
+## Verify
+
+```sh
+python -m unittest discover -s tests -v
+```
+
+Tests cover simultaneous workers and enqueue requests, delayed/priority dispatch, stale-token fencing, lease renewal, retries, dead jobs, cancellation, restart persistence, a long-running handler, and a real CLI round trip. CI runs on Linux and Windows with Python 3.11 and 3.13.
+
+## Next steps
+
+- Bounded terminal-job retention with dry-run reporting.
+- Metrics and a read-only operator dashboard.
+- Dead-job retry with a separate retry audit trail.
+
+Development history reflects actual work rather than reconstructed activity. External side effects cannot be made exactly-once by a SQLite transaction alone.
