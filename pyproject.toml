@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eventharbor-queue"
+version = "0.1.0"
+description = "A durable SQLite job queue with fenced worker leases"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+
+[project.scripts]
+eventharbor = "eventharbor.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["eventharbor*"]

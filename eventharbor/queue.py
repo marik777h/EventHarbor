@@ -1,0 +1,186 @@
+import json
+import math
+import sqlite3
+import time
+import uuid
+from contextlib import contextmanager
+
+
+class LeaseLost(RuntimeError):
+    pass
+
+
+class IdempotencyConflict(ValueError):
+    pass
+
+
+def encoded(value):
+    data = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    if len(data.encode()) > 1048576:
+        raise ValueError("JSON value exceeds 1 MiB")
+    return data
+
+
+def finite(value, label, positive=False):
+    if not math.isfinite(value) or (value <= 0 if positive else value < 0):
+        raise ValueError(f"{label} must be finite and {'positive' if positive else 'nonnegative'}")
+
+
+class Queue:
+    def __init__(self, path, clock=time.time):
+        self.path = str(path)
+        self.clock = clock
+        with self.connect() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL,
+                    idempotency_key TEXT UNIQUE, state TEXT NOT NULL DEFAULT 'queued',
+                    priority INTEGER NOT NULL, created_at REAL NOT NULL, available_at REAL NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL,
+                    lease_token TEXT, lease_until REAL, result TEXT, error TEXT
+                );
+                CREATE INDEX IF NOT EXISTS jobs_due ON jobs(state, available_at, priority);
+                CREATE TABLE IF NOT EXISTS attempts (
+                    token TEXT PRIMARY KEY, job_id TEXT NOT NULL,
+                    started_at REAL NOT NULL, finished_at REAL, outcome TEXT,
+                    FOREIGN KEY(job_id) REFERENCES jobs(id)
+                );
+                CREATE INDEX IF NOT EXISTS attempts_job ON attempts(job_id, started_at);
+            """)
+
+    @contextmanager
+    def connect(self):
+        db = sqlite3.connect(self.path, timeout=10)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def enqueue(self, kind, payload, *, key=None, delay=0, priority=0, max_attempts=3):
+        if not isinstance(kind, str) or not kind.strip() or len(kind) > 128:
+            raise ValueError("kind must contain 1 to 128 characters")
+        if key is not None and (not isinstance(key, str) or not 1 <= len(key) <= 128):
+            raise ValueError("idempotency key must contain 1 to 128 characters")
+        finite(delay, "delay")
+        if not isinstance(max_attempts, int) or not 1 <= max_attempts <= 100:
+            raise ValueError("max_attempts must be between 1 and 100")
+        if not isinstance(priority, int) or not -1000 <= priority <= 1000:
+            raise ValueError("priority must be between -1000 and 1000")
+        body = encoded(payload)
+        now = self.clock()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if key is not None:
+                existing = db.execute("SELECT * FROM jobs WHERE idempotency_key=?", (key,)).fetchone()
+                if existing:
+                    if (existing["kind"], existing["payload"], existing["priority"], existing["max_attempts"]) != (kind, body, priority, max_attempts):
+                        raise IdempotencyConflict("idempotency key already has different job parameters")
+                    return existing["id"]
+            job_id = uuid.uuid4().hex
+            db.execute(
+                "INSERT INTO jobs(id,kind,payload,idempotency_key,priority,created_at,available_at,max_attempts) "
+                "VALUES(?,?,?,?,?,?,?,?)", (job_id, kind, body, key, priority, now, now + delay, max_attempts),
+            )
+            return job_id
+
+    def claim(self, *, lease_seconds=30, kinds=None):
+        finite(lease_seconds, "lease_seconds", positive=True)
+        if kinds is not None and (not kinds or any(not isinstance(k, str) or not k for k in kinds)):
+            raise ValueError("kinds must be a nonempty collection of names")
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = self.clock()
+            expired = db.execute("SELECT id,lease_token,attempts,max_attempts FROM jobs WHERE state='running' AND lease_until<=?", (now,)).fetchall()
+            for old in expired:
+                db.execute("UPDATE attempts SET finished_at=?,outcome='expired' WHERE token=?", (now, old["lease_token"]))
+                db.execute(
+                    "UPDATE jobs SET state=?,lease_token=NULL,lease_until=NULL,error='lease expired',available_at=? WHERE id=?",
+                    ("dead" if old["attempts"] >= old["max_attempts"] else "queued", now, old["id"]),
+                )
+            sql = "SELECT * FROM jobs WHERE state='queued' AND available_at<=?"
+            params = [now]
+            if kinds is not None:
+                sql += " AND kind IN (" + ",".join("?" for _ in kinds) + ")"
+                params.extend(kinds)
+            row = db.execute(sql + " ORDER BY priority DESC,available_at,created_at,id LIMIT 1", params).fetchone()
+            if row is None:
+                return None
+            token = uuid.uuid4().hex
+            db.execute("UPDATE jobs SET state='running',attempts=attempts+1,lease_token=?,lease_until=? WHERE id=?",
+                       (token, now + lease_seconds, row["id"]))
+            db.execute("INSERT INTO attempts(token,job_id,started_at) VALUES(?,?,?)", (token, row["id"], now))
+            return self.decode(db.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone())
+
+    def active(self, db, job_id, token, now):
+        row = db.execute(
+            "SELECT * FROM jobs WHERE id=? AND state='running' AND lease_token=? AND lease_until>?",
+            (job_id, token, now),
+        ).fetchone()
+        if row is None:
+            raise LeaseLost("lease expired or belongs to another worker")
+        return row
+
+    def renew(self, job_id, token, *, lease_seconds=30):
+        finite(lease_seconds, "lease_seconds", positive=True)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = self.clock()
+            row = self.active(db, job_id, token, now)
+            until = max(row["lease_until"], now + lease_seconds)
+            db.execute("UPDATE jobs SET lease_until=? WHERE id=?", (until, job_id))
+            return until
+
+    def complete(self, job_id, token, result=None):
+        body = encoded(result)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = self.clock()
+            self.active(db, job_id, token, now)
+            db.execute("UPDATE jobs SET state='succeeded',result=?,error=NULL,lease_token=NULL,lease_until=NULL WHERE id=?", (body, job_id))
+            db.execute("UPDATE attempts SET finished_at=?,outcome='succeeded' WHERE token=?", (now, token))
+
+    def fail(self, job_id, token, error):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = self.clock()
+            row = self.active(db, job_id, token, now)
+            state = "dead" if row["attempts"] >= row["max_attempts"] else "queued"
+            available = now + min(2 ** (row["attempts"] - 1), 300)
+            db.execute("UPDATE jobs SET state=?,available_at=?,error=?,lease_token=NULL,lease_until=NULL WHERE id=?",
+                       (state, available, str(error)[:2000], job_id))
+            db.execute("UPDATE attempts SET finished_at=?,outcome='failed' WHERE token=?", (now, token))
+            return state
+
+    def cancel(self, job_id):
+        with self.connect() as db:
+            return db.execute("UPDATE jobs SET state='cancelled' WHERE id=? AND state='queued'", (job_id,)).rowcount == 1
+
+    @staticmethod
+    def decode(row):
+        if row is None:
+            return None
+        result = dict(row)
+        result["payload"] = json.loads(result["payload"])
+        result["result"] = json.loads(result["result"]) if result["result"] is not None else None
+        return result
+
+    def get(self, job_id):
+        with self.connect() as db:
+            return self.decode(db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
+
+    def list(self, state=None, limit=50):
+        if state is not None and state not in {"queued", "running", "succeeded", "dead", "cancelled"}:
+            raise ValueError("invalid state")
+        if not 1 <= limit <= 200:
+            raise ValueError("limit must be between 1 and 200")
+        with self.connect() as db:
+            rows = db.execute("SELECT * FROM jobs WHERE (? IS NULL OR state=?) ORDER BY created_at DESC,id LIMIT ?", (state, state, limit))
+            return [self.decode(row) for row in rows]
+
+    def history(self, job_id):
+        with self.connect() as db:
+            return [dict(row) for row in db.execute("SELECT * FROM attempts WHERE job_id=? ORDER BY started_at,token", (job_id,))]
