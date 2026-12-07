@@ -72,3 +72,5 @@ Tests cover simultaneous workers and enqueue requests, delayed/priority dispatch
 - Dead-job retry with a separate retry audit trail.
 
 Development history reflects actual work rather than reconstructed activity. External side effects cannot be made exactly-once by a SQLite transaction alone.
+
+Worker configuration is validated before claiming any job: handler names must be valid kinds mapped to callables, and leases must be finite and within the platform timeout limit. Unserializable handler results (including excessively nested JSON) fail the attempt through normal retry/dead-job handling rather than stranding the lease.

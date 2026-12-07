@@ -1,3 +1,4 @@
+import math
 import threading
 
 from .queue import LeaseLost
@@ -7,10 +8,18 @@ class Worker:
     """Run registered Python handlers; never deserialize executable job content."""
 
     def __init__(self, queue, handlers, lease_seconds=30):
-        if not handlers or lease_seconds < 0.3:
-            raise ValueError("handlers and a lease of at least 0.3 seconds are required")
+        if (not isinstance(lease_seconds, (int, float)) or isinstance(lease_seconds, bool)
+                or not math.isfinite(lease_seconds)
+                or not 0.3 <= lease_seconds <= threading.TIMEOUT_MAX):
+            raise ValueError("lease must be finite, at least 0.3 seconds, and within the platform timeout limit")
+        registered = dict(handlers)
+        if not registered or any(
+            not isinstance(kind, str) or not kind.strip() or len(kind) > 128
+            or not callable(handler) for kind, handler in registered.items()
+        ):
+            raise ValueError("handlers must map valid job kinds to callable functions")
         self.queue = queue
-        self.handlers = dict(handlers)
+        self.handlers = registered
         self.lease_seconds = lease_seconds
 
     def run_once(self):
@@ -43,7 +52,7 @@ class Worker:
                     raise LeaseLost("worker lost its lease during handler execution")
                 try:
                     self.queue.complete(job["id"], job["lease_token"], result)
-                except (ValueError, TypeError) as error:
+                except (ValueError, TypeError, RecursionError, UnicodeError) as error:
                     self.queue.fail(job["id"], job["lease_token"], "invalid handler result: " + type(error).__name__)
         finally:
             stop.set()
