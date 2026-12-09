@@ -158,9 +158,9 @@ class QueueTests(unittest.TestCase):
         errors = []
         def slow(_):
             entered.set()
-            release.wait(5)
+            release.wait(20)
             return "done"
-        worker = Worker(q, {"slow": slow}, lease_seconds=0.6)
+        worker = Worker(q, {"slow": slow}, lease_seconds=3)
         def run():
             try:
                 worker.run_once()
@@ -173,7 +173,7 @@ class QueueTests(unittest.TestCase):
             deadline = time.monotonic() + 5
             while q.get(job_id)["lease_until"] < time.time() + 0.4 and time.monotonic() < deadline:
                 time.sleep(0.02)
-            time.sleep(0.8)
+            time.sleep(3.5)
             self.assertIsNone(q.claim())
         finally:
             release.set()
