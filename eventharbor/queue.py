@@ -48,6 +48,10 @@ class Queue:
                 );
                 CREATE INDEX IF NOT EXISTS attempts_job ON attempts(job_id, started_at);
             """)
+            db.execute("BEGIN IMMEDIATE")
+            if "terminal_at" not in {row[1] for row in db.execute("PRAGMA table_info(jobs)")}:
+                db.execute("ALTER TABLE jobs ADD COLUMN terminal_at REAL")
+            db.execute("CREATE INDEX IF NOT EXISTS jobs_retention ON jobs(state, terminal_at)")
 
     @contextmanager
     def connect(self):
@@ -98,8 +102,9 @@ class Queue:
             for old in expired:
                 db.execute("UPDATE attempts SET finished_at=?,outcome='expired' WHERE token=?", (now, old["lease_token"]))
                 db.execute(
-                    "UPDATE jobs SET state=?,lease_token=NULL,lease_until=NULL,error='lease expired',available_at=? WHERE id=?",
-                    ("dead" if old["attempts"] >= old["max_attempts"] else "queued", now, old["id"]),
+                    "UPDATE jobs SET state=?,lease_token=NULL,lease_until=NULL,error='lease expired',available_at=?,terminal_at=? WHERE id=?",
+                    ("dead" if old["attempts"] >= old["max_attempts"] else "queued", now,
+                     now if old["attempts"] >= old["max_attempts"] else None, old["id"]),
                 )
             sql = "SELECT * FROM jobs WHERE state='queued' AND available_at<=?"
             params = [now]
@@ -140,7 +145,7 @@ class Queue:
             db.execute("BEGIN IMMEDIATE")
             now = self.clock()
             self.active(db, job_id, token, now)
-            db.execute("UPDATE jobs SET state='succeeded',result=?,error=NULL,lease_token=NULL,lease_until=NULL WHERE id=?", (body, job_id))
+            db.execute("UPDATE jobs SET state='succeeded',result=?,error=NULL,lease_token=NULL,lease_until=NULL,terminal_at=? WHERE id=?", (body, now, job_id))
             db.execute("UPDATE attempts SET finished_at=?,outcome='succeeded' WHERE token=?", (now, token))
 
     def fail(self, job_id, token, error):
@@ -150,14 +155,38 @@ class Queue:
             row = self.active(db, job_id, token, now)
             state = "dead" if row["attempts"] >= row["max_attempts"] else "queued"
             available = now + min(2 ** (row["attempts"] - 1), 300)
-            db.execute("UPDATE jobs SET state=?,available_at=?,error=?,lease_token=NULL,lease_until=NULL WHERE id=?",
-                       (state, available, str(error)[:2000], job_id))
+            db.execute("UPDATE jobs SET state=?,available_at=?,error=?,lease_token=NULL,lease_until=NULL,terminal_at=? WHERE id=?",
+                       (state, available, str(error)[:2000], now if state == "dead" else None, job_id))
             db.execute("UPDATE attempts SET finished_at=?,outcome='failed' WHERE token=?", (now, token))
             return state
 
     def cancel(self, job_id):
         with self.connect() as db:
-            return db.execute("UPDATE jobs SET state='cancelled' WHERE id=? AND state='queued'", (job_id,)).rowcount == 1
+            db.execute("BEGIN IMMEDIATE")
+            return db.execute("UPDATE jobs SET state='cancelled',terminal_at=? WHERE id=? AND state='queued'", (self.clock(), job_id)).rowcount == 1
+
+    def prune(self, before, *, states=("succeeded", "dead", "cancelled"), batch_size=100, dry_run=True):
+        """Preview or delete one bounded batch; never touch queued/running jobs."""
+        if not math.isfinite(before):
+            raise ValueError("before must be finite")
+        if not states or any(state not in {"succeeded", "dead", "cancelled"} for state in states):
+            raise ValueError("only terminal states can be pruned")
+        if type(batch_size) is not int or not 1 <= batch_size <= 1000:
+            raise ValueError("batch_size must be between 1 and 1000")
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            marks = ",".join("?" for _ in states)
+            rows = db.execute(
+                f"SELECT id FROM jobs WHERE state IN ({marks}) AND terminal_at < ? "
+                "ORDER BY terminal_at,id LIMIT ?", (*states, before, batch_size),
+            ).fetchall()
+            attempts = 0
+            for row in rows:
+                attempts += db.execute("SELECT COUNT(*) FROM attempts WHERE job_id=?", (row["id"],)).fetchone()[0]
+                if not dry_run:
+                    db.execute("DELETE FROM attempts WHERE job_id=?", (row["id"],))
+                    db.execute("DELETE FROM jobs WHERE id=?", (row["id"],))
+            return {"jobs": len(rows), "attempts": attempts, "deleted": not dry_run}
 
     @staticmethod
     def decode(row):

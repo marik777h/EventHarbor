@@ -1,5 +1,6 @@
 import argparse
 import json
+import math
 
 from .queue import LeaseLost, Queue
 
@@ -21,6 +22,11 @@ def main(argv=None):
     listing = commands.add_parser("list")
     listing.add_argument("--state")
     listing.add_argument("--limit", type=int, default=50)
+    prune = commands.add_parser("prune", help="preview one batch of old terminal jobs")
+    prune.add_argument("--older-than-hours", type=float, required=True)
+    prune.add_argument("--state", action="append", dest="states", choices=["succeeded", "dead", "cancelled"])
+    prune.add_argument("--batch-size", type=int, default=100)
+    prune.add_argument("--apply", action="store_true")
     for name in ("show", "cancel"):
         commands.add_parser(name).add_argument("id")
     for name in ("ack", "fail", "renew"):
@@ -55,6 +61,12 @@ def main(argv=None):
             output = {"state": "succeeded"}
         elif args.command == "fail":
             output = {"state": q.fail(args.id, args.token, args.error)}
+        elif args.command == "prune":
+            if not math.isfinite(args.older_than_hours) or args.older_than_hours <= 0:
+                raise ValueError("age must be positive and finite")
+            output = q.prune(q.clock() - args.older_than_hours * 3600,
+                             states=args.states or ("succeeded", "dead", "cancelled"),
+                             batch_size=args.batch_size, dry_run=not args.apply)
         else:
             output = {"lease_until": q.renew(args.id, args.token, lease_seconds=args.lease_seconds)}
         print(json.dumps(output, indent=2, allow_nan=False))
