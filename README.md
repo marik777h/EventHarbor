@@ -67,10 +67,18 @@ Tests cover simultaneous workers and enqueue requests, delayed/priority dispatch
 
 ## Next steps
 
-- Bounded terminal-job retention with dry-run reporting.
+- Retention scheduling and operational metrics.
 - Metrics and a read-only operator dashboard.
 - Dead-job retry with a separate retry audit trail.
 
 Development history reflects actual work rather than reconstructed activity. External side effects cannot be made exactly-once by a SQLite transaction alone.
 
 Worker configuration is validated before claiming any job: handler names must be valid kinds mapped to callables, and leases must be finite and within the platform timeout limit. Unserializable handler results (including excessively nested JSON) fail the attempt through normal retry/dead-job handling rather than stranding the lease.
+
+## Terminal-job retention
+
+Run `eventharbor prune --older-than-hours 168` to preview one batch. Add `--apply` to delete it, `--batch-size 500` to change the batch (1–1000), and optionally `--state succeeded` (repeatable) to select terminal states. The JSON report counts jobs and attempts in that batch, not the entire backlog. Repeat explicitly until the report contains zero jobs; previews and apply runs can differ as the queue changes.
+
+Retention uses `terminal_at`, recorded on success, final failure, cancellation or discovery of a final expired lease. Queued and running jobs are never deleted. Selection and deletion of attempts and jobs share a write transaction, serializing against claims. Each call bounds the number of jobs; attempts per job remain bounded by the queue's maximum-attempts setting.
+
+Opening an older database adds the nullable timestamp column transactionally. Old terminal jobs with unknown completion times are preserved rather than guessing their age. Back up the database before upgrading; do not run old and new program versions concurrently during migration. Deletion frees idempotency keys, ending their deduplication window. SQLite may retain freed pages and WAL space: pruning is neither secure erasure nor automatic file shrinking. Restrict maintenance to trusted operators.
