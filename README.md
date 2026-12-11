@@ -2,8 +2,6 @@
 
 A small durable job queue for Python applications that need reliable background work without a separate queue server.
 
-This is a new implementation started on December 6, 2026. It does not claim to restore the earlier unavailable EventHarbor sources.
-
 ## Design
 
 Jobs and attempts live in SQLite. Workers claim due jobs under a write transaction and receive expiring lease tokens. Completion, failure, and renewal require the current token, preventing an old worker from acknowledging a job after another worker has reclaimed it.
@@ -71,9 +69,15 @@ Tests cover simultaneous workers and enqueue requests, delayed/priority dispatch
 - Metrics and a read-only operator dashboard.
 - Dead-job retry with a separate retry audit trail.
 
-Development history reflects actual work rather than reconstructed activity. External side effects cannot be made exactly-once by a SQLite transaction alone.
+External side effects cannot be made exactly-once by a SQLite transaction alone.
 
 Worker configuration is validated before claiming any job: handler names must be valid kinds mapped to callables, and leases must be finite and within the platform timeout limit. Unserializable handler results (including excessively nested JSON) fail the attempt through normal retry/dead-job handling rather than stranding the lease.
+
+## Queue health
+
+Run `eventharbor stats` (or `Queue.stats()`) for a JSON summary: total jobs, counts by state, ready and delayed queued jobs, expired running leases, earliest queued availability and oldest ready-job age in seconds. Empty timestamps/ages are null. The response includes the observation timestamp but no job payloads, results, errors, IDs or lease tokens.
+
+One aggregate SELECT reads a consistent snapshot; the operation never claims jobs or reclaims expired leases. Expired leases remain in the running count until a worker claims again; the expired count is a subset, not an additional state. Ready jobs include `available_at == observed_at`; delayed jobs are strictly later. Age measures time since availability, not creation. All times use the queue's wall clock. The query scans queue metadata and is intended for periodic operational checks, not per-request high-frequency polling. As with all CLI commands, opening the database can perform its normal schema initialization/migration.
 
 ## Terminal-job retention
 

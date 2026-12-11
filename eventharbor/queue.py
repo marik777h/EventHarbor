@@ -210,6 +210,34 @@ class Queue:
             rows = db.execute("SELECT * FROM jobs WHERE (? IS NULL OR state=?) ORDER BY created_at DESC,id LIMIT ?", (state, state, limit))
             return [self.decode(row) for row in rows]
 
+    def stats(self):
+        """Inspect state in one read snapshot without reclaiming expired jobs."""
+        now = self.clock()
+        if not math.isfinite(now):
+            raise ValueError("clock must return a finite timestamp")
+        with self.connect() as db:
+            row = db.execute("""
+                SELECT COUNT(*) AS total,
+                    COUNT(CASE WHEN state='queued' THEN 1 END) AS queued,
+                    COUNT(CASE WHEN state='running' THEN 1 END) AS running,
+                    COUNT(CASE WHEN state='succeeded' THEN 1 END) AS succeeded,
+                    COUNT(CASE WHEN state='dead' THEN 1 END) AS dead,
+                    COUNT(CASE WHEN state='cancelled' THEN 1 END) AS cancelled,
+                    COUNT(CASE WHEN state='queued' AND available_at<=:now THEN 1 END) AS ready,
+                    COUNT(CASE WHEN state='queued' AND available_at>:now THEN 1 END) AS delayed,
+                    COUNT(CASE WHEN state='running' AND lease_until<=:now THEN 1 END) AS expired,
+                    MIN(CASE WHEN state='queued' THEN available_at END) AS next_available_at,
+                    MIN(CASE WHEN state='queued' AND available_at<=:now THEN available_at END) AS oldest_ready_at
+                FROM jobs
+            """, {"now": now}).fetchone()
+        return {
+            "observed_at": now, "total": row["total"],
+            "states": {state: row[state] for state in ("queued", "running", "succeeded", "dead", "cancelled")},
+            "ready": row["ready"], "delayed": row["delayed"],
+            "expired_leases": row["expired"], "next_available_at": row["next_available_at"],
+            "oldest_ready_age_seconds": None if row["oldest_ready_at"] is None else max(0, now - row["oldest_ready_at"]),
+        }
+
     def history(self, job_id):
         with self.connect() as db:
             return [dict(row) for row in db.execute("SELECT * FROM attempts WHERE job_id=? ORDER BY started_at,token", (job_id,))]
