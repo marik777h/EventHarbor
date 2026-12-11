@@ -2,8 +2,6 @@
 
 A small durable job queue for Python applications that need reliable background work without a separate queue server.
 
-This is a new implementation started on December 6, 2026. It does not claim to restore the earlier unavailable EventHarbor sources.
-
 ## Design
 
 Jobs and attempts live in SQLite. Workers claim due jobs under a write transaction and receive expiring lease tokens. Completion, failure, and renewal require the current token, preventing an old worker from acknowledging a job after another worker has reclaimed it.
@@ -71,7 +69,7 @@ Tests cover simultaneous workers and enqueue requests, delayed/priority dispatch
 - Metrics and a read-only operator dashboard.
 - Dead-job retry with a separate retry audit trail.
 
-Development history reflects actual work rather than reconstructed activity. External side effects cannot be made exactly-once by a SQLite transaction alone.
+External side effects cannot be made exactly-once by a SQLite transaction alone.
 
 Worker configuration is validated before claiming any job: handler names must be valid kinds mapped to callables, and leases must be finite and within the platform timeout limit. Unserializable handler results (including excessively nested JSON) fail the attempt through normal retry/dead-job handling rather than stranding the lease.
 
