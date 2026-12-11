@@ -75,6 +75,12 @@ Development history reflects actual work rather than reconstructed activity. Ext
 
 Worker configuration is validated before claiming any job: handler names must be valid kinds mapped to callables, and leases must be finite and within the platform timeout limit. Unserializable handler results (including excessively nested JSON) fail the attempt through normal retry/dead-job handling rather than stranding the lease.
 
+## Queue health
+
+Run `eventharbor stats` (or `Queue.stats()`) for a JSON summary: total jobs, counts by state, ready and delayed queued jobs, expired running leases, earliest queued availability and oldest ready-job age in seconds. Empty timestamps/ages are null. The response includes the observation timestamp but no job payloads, results, errors, IDs or lease tokens.
+
+One aggregate SELECT reads a consistent snapshot; the operation never claims jobs or reclaims expired leases. Expired leases remain in the running count until a worker claims again; the expired count is a subset, not an additional state. Ready jobs include `available_at == observed_at`; delayed jobs are strictly later. Age measures time since availability, not creation. All times use the queue's wall clock. The query scans queue metadata and is intended for periodic operational checks, not per-request high-frequency polling. As with all CLI commands, opening the database can perform its normal schema initialization/migration.
+
 ## Terminal-job retention
 
 Run `eventharbor prune --older-than-hours 168` to preview one batch. Add `--apply` to delete it, `--batch-size 500` to change the batch (1–1000), and optionally `--state succeeded` (repeatable) to select terminal states. The JSON report counts jobs and attempts in that batch, not the entire backlog. Repeat explicitly until the report contains zero jobs; previews and apply runs can differ as the queue changes.

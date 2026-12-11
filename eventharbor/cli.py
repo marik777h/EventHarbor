@@ -22,6 +22,7 @@ def main(argv=None):
     listing = commands.add_parser("list")
     listing.add_argument("--state")
     listing.add_argument("--limit", type=int, default=50)
+    commands.add_parser("stats", help="inspect aggregate queue health without claiming jobs")
     prune = commands.add_parser("prune", help="preview one batch of old terminal jobs")
     prune.add_argument("--older-than-hours", type=float, required=True)
     prune.add_argument("--state", action="append", dest="states", choices=["succeeded", "dead", "cancelled"])
@@ -49,6 +50,8 @@ def main(argv=None):
             output = q.claim(lease_seconds=args.lease_seconds, kinds=args.kinds)
         elif args.command == "list":
             output = q.list(args.state, args.limit)
+        elif args.command == "stats":
+            output = q.stats()
         elif args.command == "show":
             output = q.get(args.id)
             if output is None:
