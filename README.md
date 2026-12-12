@@ -75,6 +75,8 @@ Worker configuration is validated before claiming any job: handler names must be
 
 ## Queue health
 
+Python `claim(kinds=...)` and `prune(states=...)` accept nonempty iterables of names, including generators. Plain strings/bytes are rejected rather than interpreted as individual characters. At most 500 entries are consumed (duplicates are removed after validation); invalid filters fail before queue maintenance or claiming. Use `kinds=None` to select all job kinds. CLI repeatable options continue to supply lists.
+
 Run `eventharbor stats` (or `Queue.stats()`) for a JSON summary: total jobs, counts by state, ready and delayed queued jobs, expired running leases, earliest queued availability and oldest ready-job age in seconds. Empty timestamps/ages are null. The response includes the observation timestamp but no job payloads, results, errors, IDs or lease tokens.
 
 One aggregate SELECT reads a consistent snapshot; the operation never claims jobs or reclaims expired leases. Expired leases remain in the running count until a worker claims again; the expired count is a subset, not an additional state. Ready jobs include `available_at == observed_at`; delayed jobs are strictly later. Age measures time since availability, not creation. All times use the queue's wall clock. The query scans queue metadata and is intended for periodic operational checks, not per-request high-frequency polling. As with all CLI commands, opening the database can perform its normal schema initialization/migration.
