@@ -1,4 +1,5 @@
 import json
+from itertools import islice
 import math
 import sqlite3
 import time
@@ -24,6 +25,20 @@ def encoded(value):
 def finite(value, label, positive=False):
     if not math.isfinite(value) or (value <= 0 if positive else value < 0):
         raise ValueError(f"{label} must be finite and {'positive' if positive else 'nonnegative'}")
+
+
+def names(values):
+    if isinstance(values, (str, bytes)):
+        raise ValueError("filter must be an iterable of names, not a string")
+    try:
+        result = tuple(islice(iter(values), 501))
+    except TypeError:
+        raise ValueError("filter must be an iterable of names") from None
+    if not 1 <= len(result) <= 500 or any(
+        not isinstance(value, str) or not value.strip() or len(value) > 128 for value in result
+    ):
+        raise ValueError("filter must contain 1 to 500 valid names")
+    return tuple(dict.fromkeys(result))
 
 
 class Queue:
@@ -93,8 +108,8 @@ class Queue:
 
     def claim(self, *, lease_seconds=30, kinds=None):
         finite(lease_seconds, "lease_seconds", positive=True)
-        if kinds is not None and (not kinds or any(not isinstance(k, str) or not k for k in kinds)):
-            raise ValueError("kinds must be a nonempty collection of names")
+        if kinds is not None:
+            kinds = names(kinds)
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             now = self.clock()
@@ -169,7 +184,8 @@ class Queue:
         """Preview or delete one bounded batch; never touch queued/running jobs."""
         if not math.isfinite(before):
             raise ValueError("before must be finite")
-        if not states or any(state not in {"succeeded", "dead", "cancelled"} for state in states):
+        states = names(states)
+        if any(state not in {"succeeded", "dead", "cancelled"} for state in states):
             raise ValueError("only terminal states can be pruned")
         if type(batch_size) is not int or not 1 <= batch_size <= 1000:
             raise ValueError("batch_size must be between 1 and 1000")
