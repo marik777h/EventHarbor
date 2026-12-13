@@ -50,7 +50,7 @@ Handlers run synchronously in the worker's calling thread. A companion thread re
 - Claims increment attempts. Failures wait 1, 2, 4, ... seconds, capped at 300 seconds. A crashed worker's expired lease is reclaimed by the next claim without this explicit-failure delay.
 - Exhausted jobs become `dead`; queued jobs can be cancelled. Lease expiry is processed lazily during claims. A `running` row can therefore have an expired timestamp until the next claim.
 - `complete`, `fail`, and `renew` require the current unexpired token. Renewal never shortens a lease. An old worker cannot acknowledge a reclaimed job.
-- Payloads/results are JSON up to 1 MiB each. Each job allows 1–100 attempts. History is kept across restarts. There is no automatic retention yet; monitor database growth.
+- Payloads/results are JSON up to 1 MiB each. Each attempt budget allows 1–100 attempts; explicit dead-job retry starts a new budget. History is kept across restarts. There is no automatic retention yet; monitor database growth.
 - The database uses local wall-clock timestamps. Avoid large clock jumps. Use a local disk, not a network filesystem. Queue files, lease tokens, job data and results should be restricted to trusted operators.
 
 Manual operations are available through `claim`, `ack`, `fail`, `renew`, and `cancel`; use `eventharbor COMMAND --help`. The claim response includes the token needed for subsequent operations. Handler exceptions persist only their type to reduce accidental credential exposure; manually supplied error strings are stored as given.
@@ -67,15 +67,23 @@ Tests cover simultaneous workers and enqueue requests, delayed/priority dispatch
 
 - Retention scheduling and operational metrics.
 - Metrics and a read-only operator dashboard.
-- Dead-job retry with a separate retry audit trail.
+- Per-kind worker throughput and latency metrics.
 
 External side effects cannot be made exactly-once by a SQLite transaction alone.
 
 Worker configuration is validated before claiming any job: handler names must be valid kinds mapped to callables, and leases must be finite and within the platform timeout limit. Unserializable handler results (including excessively nested JSON) fail the attempt through normal retry/dead-job handling rather than stranding the lease.
 
+## Explicit dead-job retry
+
+Use `eventharbor retry JOB_ID --delay 60` or `Queue.retry_dead(job_id, delay=60)` after investigating a dead job. This is a mutating operation: a worker may execute its external side effects again. It accepts only existing dead jobs; queued, running, cancelled and succeeded jobs are rejected. An expired running lease must first be processed by normal claiming before the job can qualify as dead.
+
+Retry keeps the job ID, payload, kind, priority, idempotency key and maximum-attempts policy. It resets the current attempt counter to zero, clears terminal/error/result/lease fields and schedules a fresh attempt budget. Previous attempts stay in history. A transactional audit records the retry time, due time, previous attempt count and previous error; `show` includes `retries`, and the library exposes `retry_history(job_id)`. Concurrent retry requests cannot reset the same dead job twice. Old lease tokens remain invalid.
+
+Manual retries can be requested repeatedly across failed budgets, so total attempt/audit history is no longer bounded by one max-attempts value. Monitor database growth and restrict retry access to trusted operators. Retention deletes retry audit rows in the same transaction as attempts and the terminal job; its report still counts jobs and attempts, not audit rows. A batch bounds job count, not total historical rows after manual retries.
+
 ## Queue health
 
-Python `claim(kinds=...)` and `prune(states=...)` accept nonempty iterables of names, including generators. Plain strings/bytes are rejected rather than interpreted as individual characters. At most 500 entries are consumed (duplicates are removed after validation); invalid filters fail before queue maintenance or claiming. Use `kinds=None` to select all job kinds. CLI repeatable options continue to supply lists.
+Python `claim(kinds=...)` and `prune(states=...)` accept nonempty iterables of names, including generators. Plain strings/bytes are rejected rather than interpreted as individual characters. Up to 500 entries are accepted; validation consumes at most 501 to detect oversized iterables. Duplicates are removed after validation. Invalid filters fail before queue maintenance or claiming. Use `kinds=None` to select all job kinds. CLI repeatable options continue to supply lists.
 
 Run `eventharbor stats` (or `Queue.stats()`) for a JSON summary: total jobs, counts by state, ready and delayed queued jobs, expired running leases, earliest queued availability and oldest ready-job age in seconds. Empty timestamps/ages are null. The response includes the observation timestamp but no job payloads, results, errors, IDs or lease tokens.
 
@@ -85,6 +93,6 @@ One aggregate SELECT reads a consistent snapshot; the operation never claims job
 
 Run `eventharbor prune --older-than-hours 168` to preview one batch. Add `--apply` to delete it, `--batch-size 500` to change the batch (1–1000), and optionally `--state succeeded` (repeatable) to select terminal states. The JSON report counts jobs and attempts in that batch, not the entire backlog. Repeat explicitly until the report contains zero jobs; previews and apply runs can differ as the queue changes.
 
-Retention uses `terminal_at`, recorded on success, final failure, cancellation or discovery of a final expired lease. Queued and running jobs are never deleted. Selection and deletion of attempts and jobs share a write transaction, serializing against claims. Each call bounds the number of jobs; attempts per job remain bounded by the queue's maximum-attempts setting.
+Retention uses `terminal_at`, recorded on success, final failure, cancellation or discovery of a final expired lease. Queued and running jobs are never deleted. Selection and deletion of audit rows, attempts and jobs share a write transaction, serializing against claims. Each call bounds the number of jobs; manual retries can accumulate multiple attempt budgets per job.
 
 Opening an older database adds the nullable timestamp column transactionally. Old terminal jobs with unknown completion times are preserved rather than guessing their age. Back up the database before upgrading; do not run old and new program versions concurrently during migration. Deletion frees idempotency keys, ending their deduplication window. SQLite may retain freed pages and WAL space: pruning is neither secure erasure nor automatic file shrinking. Restrict maintenance to trusted operators.
