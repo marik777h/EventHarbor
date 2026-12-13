@@ -62,6 +62,13 @@ class Queue:
                     FOREIGN KEY(job_id) REFERENCES jobs(id)
                 );
                 CREATE INDEX IF NOT EXISTS attempts_job ON attempts(job_id, started_at);
+                CREATE TABLE IF NOT EXISTS retries (
+                    id INTEGER PRIMARY KEY, job_id TEXT NOT NULL,
+                    requested_at REAL NOT NULL, available_at REAL NOT NULL,
+                    previous_attempts INTEGER NOT NULL, previous_error TEXT,
+                    FOREIGN KEY(job_id) REFERENCES jobs(id)
+                );
+                CREATE INDEX IF NOT EXISTS retries_job ON retries(job_id, id);
             """)
             db.execute("BEGIN IMMEDIATE")
             if "terminal_at" not in {row[1] for row in db.execute("PRAGMA table_info(jobs)")}:
@@ -180,6 +187,27 @@ class Queue:
             db.execute("BEGIN IMMEDIATE")
             return db.execute("UPDATE jobs SET state='cancelled',terminal_at=? WHERE id=? AND state='queued'", (self.clock(), job_id)).rowcount == 1
 
+    def retry_dead(self, job_id, *, delay=0):
+        finite(delay, "delay")
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM jobs WHERE id=? AND state='dead'", (job_id,)).fetchone()
+            if row is None:
+                raise ValueError("only an existing dead job can be retried")
+            now = self.clock()
+            available_at = now + delay
+            if not math.isfinite(now) or not math.isfinite(available_at):
+                raise ValueError("retry time must be finite")
+            db.execute("INSERT INTO retries(job_id,requested_at,available_at,previous_attempts,previous_error) VALUES(?,?,?,?,?)",
+                       (job_id, now, available_at, row["attempts"], row["error"]))
+            db.execute("UPDATE jobs SET state='queued',attempts=0,available_at=?,error=NULL,result=NULL,"
+                       "lease_token=NULL,lease_until=NULL,terminal_at=NULL WHERE id=?", (available_at, job_id))
+        return job_id
+
+    def retry_history(self, job_id):
+        with self.connect() as db:
+            return [dict(row) for row in db.execute("SELECT * FROM retries WHERE job_id=? ORDER BY id", (job_id,))]
+
     def prune(self, before, *, states=("succeeded", "dead", "cancelled"), batch_size=100, dry_run=True):
         """Preview or delete one bounded batch; never touch queued/running jobs."""
         if not math.isfinite(before):
@@ -200,6 +228,7 @@ class Queue:
             for row in rows:
                 attempts += db.execute("SELECT COUNT(*) FROM attempts WHERE job_id=?", (row["id"],)).fetchone()[0]
                 if not dry_run:
+                    db.execute("DELETE FROM retries WHERE job_id=?", (row["id"],))
                     db.execute("DELETE FROM attempts WHERE job_id=?", (row["id"],))
                     db.execute("DELETE FROM jobs WHERE id=?", (row["id"],))
             return {"jobs": len(rows), "attempts": attempts, "deleted": not dry_run}

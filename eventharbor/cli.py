@@ -23,6 +23,9 @@ def main(argv=None):
     listing.add_argument("--state")
     listing.add_argument("--limit", type=int, default=50)
     commands.add_parser("stats", help="inspect aggregate queue health without claiming jobs")
+    retry = commands.add_parser("retry", help="explicitly requeue a dead job with a new attempt budget")
+    retry.add_argument("id")
+    retry.add_argument("--delay", type=float, default=0)
     prune = commands.add_parser("prune", help="preview one batch of old terminal jobs")
     prune.add_argument("--older-than-hours", type=float, required=True)
     prune.add_argument("--state", action="append", dest="states", choices=["succeeded", "dead", "cancelled"])
@@ -57,8 +60,11 @@ def main(argv=None):
             if output is None:
                 raise ValueError("job not found")
             output["history"] = q.history(args.id)
+            output["retries"] = q.retry_history(args.id)
         elif args.command == "cancel":
             output = {"cancelled": q.cancel(args.id)}
+        elif args.command == "retry":
+            output = {"id": q.retry_dead(args.id, delay=args.delay), "state": "queued"}
         elif args.command == "ack":
             q.complete(args.id, args.token, json.loads(args.result))
             output = {"state": "succeeded"}
