@@ -45,6 +45,8 @@ Handlers run synchronously in the worker's calling thread. A companion thread re
 
 ## Queue behavior
 
+Scheduling validates both durations and the injected clock before persisting timestamps. Non-finite clock values and sums that overflow to infinity raise `ValueError`; the transaction leaves jobs and attempt history unchanged. Numeric duration inputs must be ordinary integers or floats, excluding booleans. This prevents permanently delayed jobs and unexpiring leases caused by invalid arithmetic; it does not protect against finite wall-clock jumps.
+
 - Higher priorities run first; delayed jobs cannot run until due. Workers can filter by handler kind.
 - A repeated idempotency key returns its existing ID when kind, payload, priority and maximum attempts match. Different values raise `IdempotencyConflict`. A repeated request does not reschedule an existing job; its original delay remains in effect.
 - Claims increment attempts. Failures wait 1, 2, 4, ... seconds, capped at 300 seconds. A crashed worker's expired lease is reclaimed by the next claim without this explicit-failure delay.
