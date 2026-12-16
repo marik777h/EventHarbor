@@ -23,8 +23,24 @@ def encoded(value):
 
 
 def finite(value, label, positive=False):
-    if not math.isfinite(value) or (value <= 0 if positive else value < 0):
+    try:
+        valid = type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        valid = False
+    if not valid or (value <= 0 if positive else value < 0):
         raise ValueError(f"{label} must be finite and {'positive' if positive else 'nonnegative'}")
+
+
+def timestamp(now, offset=0):
+    try:
+        if type(now) not in (int, float) or not math.isfinite(now):
+            raise ValueError("clock must return a finite timestamp")
+        result = now + offset
+        if not math.isfinite(result):
+            raise ValueError("scheduled time must be finite")
+        return float(result)
+    except (OverflowError, TypeError):
+        raise ValueError("scheduled time must be finite") from None
 
 
 def names(values):
@@ -97,7 +113,8 @@ class Queue:
         if not isinstance(priority, int) or not -1000 <= priority <= 1000:
             raise ValueError("priority must be between -1000 and 1000")
         body = encoded(payload)
-        now = self.clock()
+        now = timestamp(self.clock())
+        available_at = timestamp(now, delay)
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if key is not None:
@@ -109,7 +126,7 @@ class Queue:
             job_id = uuid.uuid4().hex
             db.execute(
                 "INSERT INTO jobs(id,kind,payload,idempotency_key,priority,created_at,available_at,max_attempts) "
-                "VALUES(?,?,?,?,?,?,?,?)", (job_id, kind, body, key, priority, now, now + delay, max_attempts),
+                "VALUES(?,?,?,?,?,?,?,?)", (job_id, kind, body, key, priority, now, available_at, max_attempts),
             )
             return job_id
 
@@ -119,7 +136,8 @@ class Queue:
             kinds = names(kinds)
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            now = self.clock()
+            now = timestamp(self.clock())
+            lease_until = timestamp(now, lease_seconds)
             expired = db.execute("SELECT id,lease_token,attempts,max_attempts FROM jobs WHERE state='running' AND lease_until<=?", (now,)).fetchall()
             for old in expired:
                 db.execute("UPDATE attempts SET finished_at=?,outcome='expired' WHERE token=?", (now, old["lease_token"]))
@@ -138,7 +156,7 @@ class Queue:
                 return None
             token = uuid.uuid4().hex
             db.execute("UPDATE jobs SET state='running',attempts=attempts+1,lease_token=?,lease_until=? WHERE id=?",
-                       (token, now + lease_seconds, row["id"]))
+                       (token, lease_until, row["id"]))
             db.execute("INSERT INTO attempts(token,job_id,started_at) VALUES(?,?,?)", (token, row["id"], now))
             return self.decode(db.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone())
 
@@ -155,9 +173,9 @@ class Queue:
         finite(lease_seconds, "lease_seconds", positive=True)
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            now = self.clock()
+            now = timestamp(self.clock())
             row = self.active(db, job_id, token, now)
-            until = max(row["lease_until"], now + lease_seconds)
+            until = max(row["lease_until"], timestamp(now, lease_seconds))
             db.execute("UPDATE jobs SET lease_until=? WHERE id=?", (until, job_id))
             return until
 
@@ -165,7 +183,7 @@ class Queue:
         body = encoded(result)
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            now = self.clock()
+            now = timestamp(self.clock())
             self.active(db, job_id, token, now)
             db.execute("UPDATE jobs SET state='succeeded',result=?,error=NULL,lease_token=NULL,lease_until=NULL,terminal_at=? WHERE id=?", (body, now, job_id))
             db.execute("UPDATE attempts SET finished_at=?,outcome='succeeded' WHERE token=?", (now, token))
@@ -173,10 +191,10 @@ class Queue:
     def fail(self, job_id, token, error):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            now = self.clock()
+            now = timestamp(self.clock())
             row = self.active(db, job_id, token, now)
             state = "dead" if row["attempts"] >= row["max_attempts"] else "queued"
-            available = now + min(2 ** (row["attempts"] - 1), 300)
+            available = timestamp(now, min(2 ** (row["attempts"] - 1), 300))
             db.execute("UPDATE jobs SET state=?,available_at=?,error=?,lease_token=NULL,lease_until=NULL,terminal_at=? WHERE id=?",
                        (state, available, str(error)[:2000], now if state == "dead" else None, job_id))
             db.execute("UPDATE attempts SET finished_at=?,outcome='failed' WHERE token=?", (now, token))
@@ -185,7 +203,7 @@ class Queue:
     def cancel(self, job_id):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            return db.execute("UPDATE jobs SET state='cancelled',terminal_at=? WHERE id=? AND state='queued'", (self.clock(), job_id)).rowcount == 1
+            return db.execute("UPDATE jobs SET state='cancelled',terminal_at=? WHERE id=? AND state='queued'", (timestamp(self.clock()), job_id)).rowcount == 1
 
     def retry_dead(self, job_id, *, delay=0):
         finite(delay, "delay")
@@ -194,10 +212,8 @@ class Queue:
             row = db.execute("SELECT * FROM jobs WHERE id=? AND state='dead'", (job_id,)).fetchone()
             if row is None:
                 raise ValueError("only an existing dead job can be retried")
-            now = self.clock()
-            available_at = now + delay
-            if not math.isfinite(now) or not math.isfinite(available_at):
-                raise ValueError("retry time must be finite")
+            now = timestamp(self.clock())
+            available_at = timestamp(now, delay)
             db.execute("INSERT INTO retries(job_id,requested_at,available_at,previous_attempts,previous_error) VALUES(?,?,?,?,?)",
                        (job_id, now, available_at, row["attempts"], row["error"]))
             db.execute("UPDATE jobs SET state='queued',attempts=0,available_at=?,error=NULL,result=NULL,"
@@ -257,9 +273,7 @@ class Queue:
 
     def stats(self):
         """Inspect state in one read snapshot without reclaiming expired jobs."""
-        now = self.clock()
-        if not math.isfinite(now):
-            raise ValueError("clock must return a finite timestamp")
+        now = timestamp(self.clock())
         with self.connect() as db:
             row = db.execute("""
                 SELECT COUNT(*) AS total,
