@@ -1,6 +1,7 @@
 """Install the package, then run: python examples/worker.py"""
 
-import time
+import signal
+import threading
 
 from eventharbor import Queue, Worker
 
@@ -14,10 +15,14 @@ def summarize(payload):
 
 if __name__ == "__main__":
     worker = Worker(Queue("eventharbor.db"), {"summarize": summarize})
-    print("Worker ready; Ctrl+C to stop", flush=True)
+    stop = threading.Event()
+    def request_stop(signum, frame):
+        stop.set()
+    signal.signal(signal.SIGINT, request_stop)
+    signal.signal(signal.SIGTERM, request_stop)
+    print("Worker ready; Ctrl+C to finish the current job and stop", flush=True)
     try:
-        while True:
-            if not worker.run_once():
-                time.sleep(0.5)
+        worker.run(stop)
     except KeyboardInterrupt:
+        # A forced interruption can still leave the current lease to expire.
         pass
