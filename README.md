@@ -45,6 +45,8 @@ Handlers run synchronously in the worker's calling thread. A companion thread re
 
 ## Queue behavior
 
+`Worker.run(stop_event, poll_interval=0.5)` runs registered handlers until a threading event is set and returns the number of processed attempts (including handled failures). Idle waits wake immediately on stop. An in-flight handler finishes normally with lease renewal before the loop exits; queued jobs are left untouched. The example worker wires SIGINT/SIGTERM to that event instead of interrupting the handler. This is cooperative draining, not a hard shutdown deadline: blocked handlers cannot be forcibly stopped. A stop racing with a claim can allow that one claim to finish. Storage and lease-loss exceptions propagate to the process supervisor instead of being retried in a tight loop. Poll intervals must be finite, positive and within the platform's threading timeout limit.
+
 Scheduling validates both durations and the injected clock before persisting timestamps. Non-finite clock values and sums that overflow to infinity raise `ValueError`; the transaction leaves jobs and attempt history unchanged. Numeric duration inputs must be ordinary integers or floats, excluding booleans. This prevents permanently delayed jobs and unexpiring leases caused by invalid arithmetic; it does not protect against finite wall-clock jumps.
 
 - Higher priorities run first; delayed jobs cannot run until due. Workers can filter by handler kind.

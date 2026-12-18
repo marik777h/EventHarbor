@@ -22,6 +22,19 @@ class Worker:
         self.handlers = registered
         self.lease_seconds = lease_seconds
 
+    def run(self, stop_event, *, poll_interval=0.5):
+        """Drain the in-flight handler when stopped; propagate storage/lease errors."""
+        if (type(poll_interval) not in (int, float) or not math.isfinite(poll_interval)
+                or not 0 < poll_interval <= threading.TIMEOUT_MAX):
+            raise ValueError("poll_interval must be finite, positive and within the platform timeout limit")
+        processed = 0
+        while not stop_event.is_set():
+            if self.run_once():
+                processed += 1
+            else:
+                stop_event.wait(poll_interval)
+        return processed
+
     def run_once(self):
         job = self.queue.claim(lease_seconds=self.lease_seconds, kinds=list(self.handlers))
         if job is None:
