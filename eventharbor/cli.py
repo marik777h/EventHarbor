@@ -22,7 +22,8 @@ def main(argv=None):
     listing = commands.add_parser("list")
     listing.add_argument("--state")
     listing.add_argument("--limit", type=int, default=50)
-    commands.add_parser("stats", help="inspect aggregate queue health without claiming jobs")
+    stats = commands.add_parser("stats", help="inspect aggregate queue health without claiming jobs")
+    stats.add_argument("--kind", help="restrict counts and timing to one exact job kind")
     retry = commands.add_parser("retry", help="explicitly requeue a dead job with a new attempt budget")
     retry.add_argument("id")
     retry.add_argument("--delay", type=float, default=0)
@@ -54,7 +55,7 @@ def main(argv=None):
         elif args.command == "list":
             output = q.list(args.state, args.limit)
         elif args.command == "stats":
-            output = q.stats()
+            output = q.stats(kind=args.kind)
         elif args.command == "show":
             output = q.get(args.id)
             if output is None:
