@@ -72,6 +72,7 @@ class Queue:
                     lease_token TEXT, lease_until REAL, result TEXT, error TEXT
                 );
                 CREATE INDEX IF NOT EXISTS jobs_due ON jobs(state, available_at, priority);
+                CREATE INDEX IF NOT EXISTS jobs_kind ON jobs(kind);
                 CREATE TABLE IF NOT EXISTS attempts (
                     token TEXT PRIMARY KEY, job_id TEXT NOT NULL,
                     started_at REAL NOT NULL, finished_at REAL, outcome TEXT,
@@ -271,8 +272,10 @@ class Queue:
             rows = db.execute("SELECT * FROM jobs WHERE (? IS NULL OR state=?) ORDER BY created_at DESC,id LIMIT ?", (state, state, limit))
             return [self.decode(row) for row in rows]
 
-    def stats(self):
+    def stats(self, *, kind=None):
         """Inspect state in one read snapshot without reclaiming expired jobs."""
+        if kind is not None and (not isinstance(kind, str) or not kind.strip() or len(kind) > 128):
+            raise ValueError("kind must contain 1 to 128 characters")
         now = timestamp(self.clock())
         with self.connect() as db:
             row = db.execute("""
@@ -288,7 +291,7 @@ class Queue:
                     MIN(CASE WHEN state='queued' THEN available_at END) AS next_available_at,
                     MIN(CASE WHEN state='queued' AND available_at<=:now THEN available_at END) AS oldest_ready_at
                 FROM jobs
-            """, {"now": now}).fetchone()
+            """ + (" WHERE kind=:kind" if kind is not None else ""), {"now": now, "kind": kind}).fetchone()
         return {
             "observed_at": now, "total": row["total"],
             "states": {state: row[state] for state in ("queued", "running", "succeeded", "dead", "cancelled")},
