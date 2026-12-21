@@ -22,6 +22,7 @@ def main(argv=None):
     listing = commands.add_parser("list")
     listing.add_argument("--state")
     listing.add_argument("--limit", type=int, default=50)
+    listing.add_argument("--summary", action="store_true", help="omit payloads, results, errors and lease tokens")
     stats = commands.add_parser("stats", help="inspect aggregate queue health without claiming jobs")
     stats.add_argument("--kind", help="restrict counts and timing to one exact job kind")
     retry = commands.add_parser("retry", help="explicitly requeue a dead job with a new attempt budget")
@@ -53,7 +54,7 @@ def main(argv=None):
         elif args.command == "claim":
             output = q.claim(lease_seconds=args.lease_seconds, kinds=args.kinds)
         elif args.command == "list":
-            output = q.list(args.state, args.limit)
+            output = q.list(args.state, args.limit, summary=args.summary)
         elif args.command == "stats":
             output = q.stats(kind=args.kind)
         elif args.command == "show":
