@@ -227,8 +227,9 @@ class Queue:
 
     def prune(self, before, *, states=("succeeded", "dead", "cancelled"), batch_size=100, dry_run=True):
         """Preview or delete one bounded batch; never touch queued/running jobs."""
-        if not math.isfinite(before):
-            raise ValueError("before must be finite")
+        if type(dry_run) is not bool:
+            raise ValueError("dry_run must be a boolean")
+        before = timestamp(before)
         states = names(states)
         if any(state not in {"succeeded", "dead", "cancelled"} for state in states):
             raise ValueError("only terminal states can be pruned")
