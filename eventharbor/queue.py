@@ -263,14 +263,18 @@ class Queue:
         with self.connect() as db:
             return self.decode(db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
 
-    def list(self, state=None, limit=50):
+    def list(self, state=None, limit=50, *, summary=False):
         if state is not None and state not in {"queued", "running", "succeeded", "dead", "cancelled"}:
             raise ValueError("invalid state")
         if not 1 <= limit <= 200:
             raise ValueError("limit must be between 1 and 200")
+        if type(summary) is not bool:
+            raise ValueError("summary must be a boolean")
+        columns = ("id,kind,state,priority,created_at,available_at,attempts,max_attempts,"
+                   "lease_until,terminal_at") if summary else "*"
         with self.connect() as db:
-            rows = db.execute("SELECT * FROM jobs WHERE (? IS NULL OR state=?) ORDER BY created_at DESC,id LIMIT ?", (state, state, limit))
-            return [self.decode(row) for row in rows]
+            rows = db.execute(f"SELECT {columns} FROM jobs WHERE (? IS NULL OR state=?) ORDER BY created_at DESC,id LIMIT ?", (state, state, limit))
+            return [dict(row) if summary else self.decode(row) for row in rows]
 
     def stats(self, *, kind=None):
         """Inspect state in one read snapshot without reclaiming expired jobs."""
