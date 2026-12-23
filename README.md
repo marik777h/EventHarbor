@@ -79,6 +79,8 @@ External side effects cannot be made exactly-once by a SQLite transaction alone.
 
 Worker configuration is validated before claiming any job: handler names must be valid kinds mapped to callables, and leases must be finite and within the platform timeout limit. Unserializable handler results (including excessively nested JSON) fail the attempt through normal retry/dead-job handling rather than stranding the lease.
 
+Workers accept 1 to 500 distinct handler kinds, matching the queue's claim-filter limit. Larger registries fail during construction instead of producing an unusable worker that fails on its first claim. Each worker copies the supplied mapping; later changes to that mapping do not change its registered handlers. Split larger registries across workers with explicit subsets.
+
 ## Explicit dead-job retry
 
 Use `eventharbor retry JOB_ID --delay 60` or `Queue.retry_dead(job_id, delay=60)` after investigating a dead job. This is a mutating operation: a worker may execute its external side effects again. It accepts only existing dead jobs; queued, running, cancelled and succeeded jobs are rejected. An expired running lease must first be processed by normal claiming before the job can qualify as dead.

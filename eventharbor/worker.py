@@ -13,7 +13,9 @@ class Worker:
                 or not 0.3 <= lease_seconds <= threading.TIMEOUT_MAX):
             raise ValueError("lease must be finite, at least 0.3 seconds, and within the platform timeout limit")
         registered = dict(handlers)
-        if not registered or any(
+        if not 1 <= len(registered) <= 500:
+            raise ValueError("handlers must contain 1 to 500 job kinds")
+        if any(
             not isinstance(kind, str) or not kind.strip() or len(kind) > 128
             or not callable(handler) for kind, handler in registered.items()
         ):
