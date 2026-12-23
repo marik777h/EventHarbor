@@ -59,6 +59,8 @@ Scheduling validates both durations and the injected clock before persisting tim
 
 Manual operations are available through `claim`, `ack`, `fail`, `renew`, and `cancel`; use `eventharbor COMMAND --help`. The claim response includes the token needed for subsequent operations. Handler exceptions persist only their type to reduce accidental credential exposure; manually supplied error strings are stored as given.
 
+CLI database failures write one generic error to stderr with no success JSON or traceback. SQLite busy/locked errors, including extended result codes, exit with status 75; other SQLite errors exit with status 1. Input and lease errors retain status 2. Database error text, paths and SQL are omitted. SQLite may wait up to the configured 10-second busy timeout first. No command is retried automatically: an error does not prove a mutation was not committed. Inspect state and reuse an enqueue idempotency key before retrying. Python queue and worker methods continue to raise their original storage exceptions.
+
 ## Verify
 
 ```sh

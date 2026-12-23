@@ -1,6 +1,7 @@
 import argparse
 import json
 import math
+import sqlite3
 
 from .queue import LeaseLost, Queue
 
@@ -81,6 +82,11 @@ def main(argv=None):
         else:
             output = {"lease_until": q.renew(args.id, args.token, lease_seconds=args.lease_seconds)}
         print(json.dumps(output, indent=2, allow_nan=False))
+    except sqlite3.Error as error:
+        code = getattr(error, "sqlite_errorcode", None)
+        if isinstance(code, int) and (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            parser.exit(75, "error: database is busy or locked; inspect state before retrying\n")
+        parser.exit(1, "error: database operation failed; check database access and integrity\n")
     except (ValueError, LeaseLost) as error:
         parser.exit(2, f"error: {error}\n")
     return 0
