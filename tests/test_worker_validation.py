@@ -43,6 +43,27 @@ class WorkerValidationTests(unittest.TestCase):
                 self.assertTrue(job["error"].startswith("invalid handler result:"))
                 self.assertEqual(self.queue.history(job_id)[0]["outcome"], "failed")
 
+    def test_oversized_registry_is_rejected_before_claiming(self):
+        job_id = self.queue.enqueue("demo", {}, max_attempts=1)
+        handlers = {f"kind-{index}": lambda _: None for index in range(500)}
+        handlers["demo"] = lambda _: None
+        with patch.object(self.queue, "claim", side_effect=AssertionError("job claimed")):
+            with self.assertRaisesRegex(ValueError, "1 to 500"):
+                Worker(self.queue, handlers)
+        self.assertEqual(self.queue.get(job_id)["attempts"], 0)
+        self.assertEqual(self.queue.history(job_id), [])
+
+    def test_maximum_registry_dispatches_last_kind_without_claiming_unknown_jobs(self):
+        handlers = {f"kind-{index}": lambda value: value["n"] + 1 for index in range(500)}
+        unknown = self.queue.enqueue("unknown", {}, priority=100)
+        job_id = self.queue.enqueue("kind-499", {"n": 41})
+        worker = Worker(self.queue, handlers)
+        handlers.clear()
+        self.assertTrue(worker.run_once())
+        self.assertEqual(self.queue.get(job_id)["result"], 42)
+        self.assertEqual(self.queue.get(unknown)["attempts"], 0)
+        self.assertFalse(worker.run_once())
+
     def test_encoder_recursion_error_uses_failure_transition(self):
         job_id = self.queue.enqueue("demo", {}, max_attempts=1)
         with patch("eventharbor.queue.encoded", side_effect=RecursionError):
