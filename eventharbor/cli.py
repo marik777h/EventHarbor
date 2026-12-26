@@ -24,6 +24,10 @@ def main(argv=None):
     listing.add_argument("--state")
     listing.add_argument("--limit", type=int, default=50)
     listing.add_argument("--summary", action="store_true", help="omit payloads, results, errors and lease tokens")
+    page = commands.add_parser("page", help="browse job metadata with a continuation cursor")
+    page.add_argument("--state")
+    page.add_argument("--limit", type=int, default=50)
+    page.add_argument("--cursor", help="next_cursor from a previous page with the same state filter")
     stats = commands.add_parser("stats", help="inspect aggregate queue health without claiming jobs")
     stats.add_argument("--kind", help="restrict counts and timing to one exact job kind")
     retry = commands.add_parser("retry", help="explicitly requeue a dead job with a new attempt budget")
@@ -56,6 +60,8 @@ def main(argv=None):
             output = q.claim(lease_seconds=args.lease_seconds, kinds=args.kinds)
         elif args.command == "list":
             output = q.list(args.state, args.limit, summary=args.summary)
+        elif args.command == "page":
+            output = q.page(state=args.state, limit=args.limit, cursor=args.cursor)
         elif args.command == "stats":
             output = q.stats(kind=args.kind)
         elif args.command == "show":
