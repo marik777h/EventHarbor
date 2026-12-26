@@ -1,10 +1,15 @@
+import base64
 import json
 from itertools import islice
 import math
+import re
 import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
+
+SUMMARY_COLUMNS = ("id,kind,state,priority,created_at,available_at,attempts,max_attempts,"
+                   "lease_until,terminal_at")
 
 
 class LeaseLost(RuntimeError):
@@ -73,6 +78,8 @@ class Queue:
                 );
                 CREATE INDEX IF NOT EXISTS jobs_due ON jobs(state, available_at, priority);
                 CREATE INDEX IF NOT EXISTS jobs_kind ON jobs(kind);
+                CREATE INDEX IF NOT EXISTS jobs_page ON jobs(created_at DESC, id ASC);
+                CREATE INDEX IF NOT EXISTS jobs_state_page ON jobs(state, created_at DESC, id ASC);
                 CREATE TABLE IF NOT EXISTS attempts (
                     token TEXT PRIMARY KEY, job_id TEXT NOT NULL,
                     started_at REAL NOT NULL, finished_at REAL, outcome TEXT,
@@ -271,11 +278,53 @@ class Queue:
             raise ValueError("limit must be between 1 and 200")
         if type(summary) is not bool:
             raise ValueError("summary must be a boolean")
-        columns = ("id,kind,state,priority,created_at,available_at,attempts,max_attempts,"
-                   "lease_until,terminal_at") if summary else "*"
+        columns = SUMMARY_COLUMNS if summary else "*"
         with self.connect() as db:
             rows = db.execute(f"SELECT {columns} FROM jobs WHERE (? IS NULL OR state=?) ORDER BY created_at DESC,id LIMIT ?", (state, state, limit))
             return [dict(row) if summary else self.decode(row) for row in rows]
+
+    def page(self, *, state=None, limit=50, cursor=None):
+        """Read one metadata-only page; cursors retain their original state filter."""
+        if state is not None and (not isinstance(state, str) or state not in {
+            "queued", "running", "succeeded", "dead", "cancelled"
+        }):
+            raise ValueError("invalid state")
+        if type(limit) is not int or not 1 <= limit <= 200:
+            raise ValueError("limit must be between 1 and 200")
+        boundary = None
+        if cursor is not None:
+            try:
+                if not isinstance(cursor, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,512}", cursor):
+                    raise ValueError()
+                boundary = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+                if (not isinstance(boundary, list) or len(boundary) != 4
+                        or type(boundary[0]) is not int or boundary[0] != 1
+                        or type(boundary[1]) not in (int, float) or not math.isfinite(boundary[1])
+                        or not isinstance(boundary[2], str) or not re.fullmatch(r"[0-9a-f]{32}", boundary[2])
+                        or boundary[3] != state):
+                    raise ValueError()
+                boundary[1] = float(boundary[1])
+            except (ValueError, TypeError, UnicodeError, OverflowError, RecursionError):
+                raise ValueError("invalid job cursor or mismatched state filter") from None
+        conditions, params = [], []
+        if state is not None:
+            conditions.append("state=?")
+            params.append(state)
+        if boundary is not None:
+            conditions.append("(created_at < ? OR (created_at = ? AND id > ?))")
+            params.extend((boundary[1], boundary[1], boundary[2]))
+        sql = f"SELECT {SUMMARY_COLUMNS} FROM jobs"
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
+        with self.connect() as db:
+            rows = db.execute(sql + " ORDER BY created_at DESC,id ASC LIMIT ?", (*params, limit + 1)).fetchall()
+        jobs = [dict(row) for row in rows[:limit]]
+        next_cursor = None
+        if len(rows) > limit:
+            last = jobs[-1]
+            data = json.dumps([1, last["created_at"], last["id"], state], separators=(",", ":"), allow_nan=False).encode()
+            next_cursor = base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+        return {"jobs": jobs, "next_cursor": next_cursor}
 
     def stats(self, *, kind=None):
         """Inspect state in one read snapshot without reclaiming expired jobs."""
